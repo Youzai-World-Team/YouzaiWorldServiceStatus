@@ -61,6 +61,7 @@ const overallIcon = computed(() => {
 const overallTitle = computed(() => {
   if (!snapshot.value) return '正在获取服务状态'
   if (snapshot.value.overall === 'operational') return '所有服务运行正常'
+  if (snapshot.value.overall === 'unknown') return '服务状态暂时无法确认'
   if (snapshot.value.overall === 'outage') return '多项服务当前不可用'
   return '部分服务运行异常'
 })
@@ -75,16 +76,11 @@ const overallDescription = computed(() => {
   return abnormal.length ? `受影响项目：${abnormal.join('、')}` : '官网、接口、资源、邮件与游戏服务均可正常访问。'
 })
 
-const availability = computed(() => {
-  const history = snapshot.value?.history || []
-  if (!history.length) return null
-  const online = history.filter((point) => point.status === 'online').length
-  return online / history.length * 100
-})
-
+const availability = computed(() => snapshot.value?.availability?.node.onlinePercent ?? null)
 const emptyHistoryPoints = computed(() => Math.max(96 - (snapshot.value?.history.length || 0), 0))
 
-function toneLabel(tone: StatusTone): string {
+function toneLabel(tone: StatusTone, stale = false): string {
+  if (stale && (tone === 'operational' || tone === 'degraded')) return '最近在线'
   return statusLabels[tone]
 }
 
@@ -109,8 +105,8 @@ function formatUsage(value?: number | null): string {
   return value === null || value === undefined ? '-' : `${value.toFixed(1)}%`
 }
 
-function historyTitle(time: number, status: 'online' | 'offline'): string {
-  return `${formatTime(time)} · ${status === 'online' ? '在线' : '离线'}`
+function historyTitle(time: number, status: 'online' | 'offline' | 'unknown'): string {
+  return `${formatTime(time)} · ${status === 'online' ? '在线' : status === 'offline' ? '离线' : '状态未知'}`
 }
 
 async function loadStatus() {
@@ -120,7 +116,8 @@ async function loadStatus() {
   try {
     snapshot.value = await $fetch<StatusSnapshot>('/api/status')
   } catch {
-    requestError.value = '状态数据刷新失败，当前继续显示最近一次结果。'
+    requestError.value = '状态数据刷新失败，等待下一次检测。'
+    if (snapshot.value && Date.now() - snapshot.value.generatedAt > 6 * 60 * 1000) snapshot.value = undefined
   } finally {
     refreshing.value = false
   }
@@ -216,7 +213,7 @@ onBeforeUnmount(() => {
               </div>
               <div class="service-status">
                 <span class="status-badge" :class="`tone-${service.status}`">
-                  <i />{{ toneLabel(service.status) }}
+                  <i />{{ toneLabel(service.status, service.stale) }}
                 </span>
                 <span>{{ formatLatency(service.latencyMs) }}</span>
               </div>
@@ -249,7 +246,7 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
                 <span class="status-badge" :class="`tone-${snapshot.node.status}`">
-                  <i />{{ toneLabel(snapshot.node.status) }}
+                  <i />{{ toneLabel(snapshot.node.status, snapshot.node.stale) }}
                 </span>
               </div>
 
@@ -297,7 +294,7 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
                 <span class="status-badge" :class="`tone-${snapshot.minecraft.status}`">
-                  <i />{{ toneLabel(snapshot.minecraft.status) }}
+                  <i />{{ toneLabel(snapshot.minecraft.status, snapshot.minecraft.stale) }}
                 </span>
               </div>
 
@@ -351,6 +348,15 @@ onBeforeUnmount(() => {
             {{ snapshot.errors.history || '暂无历史监控数据' }}
           </div>
 
+          <p class="source-note">节点监控覆盖率 {{ snapshot.availability?.node.coveragePercent.toFixed(1) ?? '-' }}%；未知状态不计为离线。</p>
+          <div class="section-heading history-heading">
+            <h2>Minecraft 在线率</h2>
+            <strong>{{ snapshot.availability?.minecraft.onlinePercent == null ? '-' : `${snapshot.availability.minecraft.onlinePercent.toFixed(1)}%` }}</strong>
+          </div>
+          <div v-if="snapshot.minecraftHistory?.length" class="history-chart" role="img" aria-label="最近 24 小时 Minecraft 状态">
+            <span v-for="point in snapshot.minecraftHistory" :key="point.time" class="history-segment" :class="`history-segment--${point.status}`" :title="historyTitle(point.time, point.status)" />
+          </div>
+          <p class="source-note">游戏监控覆盖率 {{ snapshot.availability?.minecraft.coveragePercent.toFixed(1) ?? '-' }}%</p>
           <div class="history-axis" aria-hidden="true">
             <span>24 小时前</span>
             <span>12 小时前</span>

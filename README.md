@@ -35,6 +35,17 @@ pnpm deploy
 
 首次部署前请在 `wrangler.jsonc` 中替换 `database_id`，或执行 `wrangler d1 create youzaiworld-service-status` 后填入返回的数据库 ID；随后使用 `wrangler d1 migrations apply youzaiworld-service-status --remote` 应用 `migrations/0001_status_samples.sql`。
 
+## 2026-12-26 状态误报修复
+
+- 节点监控过期、TLS/DNS/连接/响应格式错误保留 `unknown`，不再转换为确认离线；HTTP 探测网络失败同样保持未知。
+- `/api/status` 新增 `minecraftHistory` 和 `availability.node/minecraft`。在线率按五分钟原始有效样本计算，未知和缺失只影响 `coveragePercent`；全部未知时 `onlinePercent` 为 `null`。图表灰色表示未知，红色只表示确认的 `outage`。
+- `status_last_success` 独立保存每个项目的成功观测，不受失败历史桶覆盖影响；短期复用最多六分钟，保留原始错误、成功时间和 `observed`，不会延长成功记录时间。
+- Minecraft 在八秒总时限内对瞬时断连重试一次，返回实际 SRV 目标以及 DNS、TCP、状态响应耗时；失败日志包含检测阶段。
+- 发布前运行 `wrangler d1 migrations apply youzaiworld-service-status --remote` 应用新增的 `0002_status_last_success.sql`。运行期也使用幂等建表兼容首次请求；无 D1 绑定会明确报告仅使用内存。
+- 建议先发布 Worker，再发布 API 后台和官网。旧后台/首页组件不支持未知历史，三端应配套更新。API 会重新解释已有原始状态，不把历史未知记录改写为在线。
+
+本次排查发现节点监控域名 `api.eqad.fun` 的证书已过期，Minecraft 的 Worker 探测超时。源码修复不能续期外部证书或修复 FRP 配置；需要修复该域名的证书链，并检查 `frp-top.com:52531` 的转发与游戏服日志。请继续保留严格 TLS 校验。
+
 ## 2026-09-11 误报排查
 
 提供的日志导出包含 150 条记录，其中 43 次 Cron 均执行成功，但持续记录 Minecraft 异常；这份导出并不是连续七天的全部采样。真实请求定位到以下问题：

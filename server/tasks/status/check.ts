@@ -24,7 +24,7 @@ export default defineTask({
         ageMs: snapshot.node.timestamp === null ? null : snapshot.generatedAt - snapshot.node.timestamp,
         message: snapshot.node.message,
       },
-      minecraft: { status: snapshot.minecraft.status, message: snapshot.minecraft.message },
+      minecraft: { status: snapshot.minecraft.status, message: snapshot.minecraft.message, probeTarget: snapshot.minecraft.probeTarget, probePhase: snapshot.minecraft.probePhase, dnsLatencyMs: snapshot.minecraft.dnsLatencyMs, tcpLatencyMs: snapshot.minecraft.tcpLatencyMs, responseLatencyMs: snapshot.minecraft.responseLatencyMs },
       errors: snapshot.errors,
     }
 

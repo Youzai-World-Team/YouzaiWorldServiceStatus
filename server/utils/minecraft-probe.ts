@@ -18,6 +18,17 @@ export interface MinecraftProbeResult {
   protocol: number
   players: { online: number; max: number }
   round_trip_latency: number
+  probeTarget?: string
+  dnsLatencyMs?: number
+  tcpLatencyMs?: number
+  responseLatencyMs?: number
+}
+
+function probeError(error: unknown, phase: string, endpoint?: MinecraftEndpoint): Error {
+  const original = error instanceof Error ? error : new Error(String(error))
+  const wrapped = new Error(`Minecraft ${phase}检测失败${endpoint ? `（${endpoint.host}:${endpoint.port}）` : ''}：${original.message}`, { cause: original })
+  wrapped.name = original.name
+  return Object.assign(wrapped, { probePhase: phase, probeTarget: endpoint ? `${endpoint.host}:${endpoint.port}` : undefined })
 }
 
 async function resolveEndpoint(host: string, port: number, signal: AbortSignal): Promise<MinecraftEndpoint> {
@@ -129,19 +140,22 @@ async function queryStatus(
     const socket = connectSocket(endpoint)
     let received = Buffer.alloc(0)
     let finished = false
+    const startedAt = performance.now()
+    let connectedAt: number | undefined
     const finish = (error?: unknown, result?: Omit<MinecraftProbeResult, 'round_trip_latency'>) => {
       if (finished) return
       finished = true
       signal.removeEventListener('abort', onAbort)
       socket.destroy()
-      if (error) reject(error)
-      else resolve(result!)
+      if (error) reject(probeError(error, connectedAt === undefined ? 'TCP连接' : '状态响应', endpoint))
+      else resolve({ ...result!, tcpLatencyMs: Math.round(connectedAt! - startedAt), responseLatencyMs: Math.round(performance.now() - connectedAt!) })
     }
     const onAbort = () => finish(signal.reason)
     signal.addEventListener('abort', onAbort, { once: true })
     socket.once('error', (error) => finish(error))
     socket.once('close', () => finish(new Error('Minecraft 连接在返回状态前关闭')))
     socket.once('connect', () => {
+      connectedAt = performance.now()
       if (!finished) socket.write(statusRequest(handshakeHost, endpoint.port))
     })
     socket.on('data', (chunk: Buffer) => {
@@ -166,9 +180,21 @@ export async function probeMinecraftStatus(host: string, port = 25703, options: 
   const timer = setTimeout(() => controller.abort(new DOMException('Minecraft 直连检测超时', 'TimeoutError')), options.timeoutMs ?? 8000)
   const started = performance.now()
   try {
-    const endpoint = await resolveEndpoint(host, port, controller.signal)
-    const status = await queryStatus(endpoint, host, controller.signal, options.connectSocket ?? ((target) => createConnection(target)))
-    return { ...status, round_trip_latency: Math.max(0, Math.round(performance.now() - started)) }
+    let endpoint: MinecraftEndpoint
+    try { endpoint = await resolveEndpoint(host, port, controller.signal) }
+    catch (error) { throw probeError(error, 'DNS') }
+    const dnsLatencyMs = Math.round(performance.now() - started)
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const status = await queryStatus(endpoint, host, controller.signal, options.connectSocket ?? ((target) => createConnection(target)))
+        return { ...status, probeTarget: `${endpoint.host}:${endpoint.port}`, dnsLatencyMs, round_trip_latency: Math.max(0, Math.round(performance.now() - started)) }
+      } catch (error) {
+        // 总时限内对瞬时断连重试一次；无效状态包不能靠重试变成在线。
+        const message = error instanceof Error ? error.message : ''
+        if (attempt >= 1 || controller.signal.aborted || /状态包|状态响应格式/.test(message)) throw error
+        await new Promise((resolve) => setTimeout(resolve, 150))
+      }
+    }
   } finally {
     clearTimeout(timer)
   }

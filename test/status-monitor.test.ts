@@ -43,7 +43,7 @@ test('节点 ISO 时间戳在十分钟内会保持在线', () => {
   assert.equal(node.timestamp, timestamp)
 })
 
-test('超过十分钟未更新的节点会被标记为离线', () => {
+test('超过十分钟未更新的节点只标为监控状态未知', () => {
   const node = normalizeNodeResponse({
     status: 200,
     data: [{
@@ -53,14 +53,14 @@ test('超过十分钟未更新的节点会被标记为离线', () => {
     }],
   }, 1_800_000_700_001)
 
-  assert.equal(node.status, 'outage')
+  assert.equal(node.status, 'unknown')
 })
 
 test('节点新鲜度以十分钟为边界，不因 ISO 格式提前判为离线', () => {
   const timestamp = Date.parse('2026-09-11T12:00:00.000Z')
   const payload = { status: 200, data: [{ nickname: 'EQAD-003', timestamp: new Date(timestamp).toISOString() }] }
   assert.equal(normalizeNodeResponse(payload, timestamp + 600000).status, 'operational')
-  assert.equal(normalizeNodeResponse(payload, timestamp + 600001).status, 'outage')
+  assert.equal(normalizeNodeResponse(payload, timestamp + 600001).status, 'unknown')
 })
 
 test('Minecraft 在线响应会保留玩家、版本和延迟', () => {
@@ -330,7 +330,50 @@ test('单次瞬时失败会沿用最近一次成功状态并标记过期', () =>
     minecraft: current.minecraft,
   }, 1_800_000_030_000)
   assert.equal(partial.node.status, 'operational')
-  assert.equal(partial.errors.node, undefined)
+  assert.equal(partial.errors.node, '响应超时')
   assert.equal(partial.minecraft.status, 'unknown')
   assert.equal(partial.errors.minecraft, '响应超时')
+})
+
+
+test('全为未知时总体状态不会变成确认中断', () => {
+  const node: any = { status: 'unknown' }
+  const minecraft: any = { status: 'unknown' }
+  assert.equal(deriveOverallStatus([], node, minecraft), 'unknown')
+})
+
+test('节点时间戳缺失或明显超前时不能伪装成在线', () => {
+  const now = Date.now()
+  for (const timestamp of [null, now + 120000]) {
+    const node = normalizeNodeResponse({status:200, data:[{nickname:'EQAD-003', timestamp}]}, now)
+    assert.equal(node.status, 'unknown')
+    assert.equal(node.lastSuccessAt, undefined)
+  }
+})
+
+test('节点 TLS 证书过期保留原因，其他服务正常', async (t) => {
+  const http = mockServiceFetch(t)
+  const original = globalThis.fetch
+  t.mock.method(globalThis, 'fetch', async (input: any, init: any) => {
+    if (String(input).includes('api.eqad.fun')) throw new TypeError('fetch failed', { cause: { code: 'CERT_HAS_EXPIRED' } })
+    return original(input, init)
+  })
+  const snapshot = await collectStatusSnapshot(async () => ({ online: true, version: '26.2', protocol: 776, players: { online: 0, max: 20 }, round_trip_latency: 10 }))
+  assert.equal(snapshot.node.status, 'unknown')
+  assert.equal(snapshot.errors.node, 'TLS 证书已过期')
+  assert.equal(snapshot.minecraft.online, true)
+  assert.ok(http.mock.callCount() > 0)
+})
+
+test('复用状态保留逐项成功时间，连续失败不会刷新宽限期限', () => {
+  const now = Date.now()
+  const previous: any = { generatedAt: now, services: [], node: { status: 'unknown' }, minecraft: { status: 'operational', online: true, lastSuccessAt: now - 300000 }, errors: {}, history: [] }
+  const failed: any = { ...previous, minecraft: { status: 'unknown', online: false }, errors: { minecraft: 'Minecraft 连接在返回状态前关闭' } }
+  const recovered = recoverTransientFailures(failed, previous, now)
+  assert.equal(recovered.minecraft.online, true)
+  assert.equal(recovered.minecraft.lastSuccessAt, now - 300000)
+  assert.equal(recovered.observed?.minecraft.status, 'unknown')
+  assert.equal(recovered.errors.minecraft, failed.errors.minecraft)
+  const expired = recoverTransientFailures(failed, recovered, now + 61000)
+  assert.equal(expired.minecraft.status, 'unknown')
 })

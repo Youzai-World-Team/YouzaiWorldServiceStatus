@@ -9,9 +9,11 @@ import type {
 import {
   getLatestMemoryStatusSnapshot,
   getLatestStatusSnapshot,
+  getLastSuccessfulStatusSnapshot,
   getMemoryStatusHistory,
   getStatusHistory,
-  historyPoints,
+  hasStatusDatabase,
+  statusHistoryData,
   saveStatusSnapshot,
 } from './status-db.ts'
 import { probeMinecraftStatus } from './minecraft-probe.ts'
@@ -110,6 +112,10 @@ function usagePercent(value: unknown): number | null {
 function errorMessage(error: unknown, fallback: string): string {
   const name = error instanceof Error ? error.name : ''
   const message = error instanceof Error ? error.message : ''
+  const cause = (error as { cause?: { code?: string }; code?: string } | null)?.cause
+  const code = cause?.code ?? (error as { code?: string } | null)?.code
+  if (code === 'CERT_HAS_EXPIRED') return 'TLS 证书已过期'
+  if (code && /CERT|SSL|TLS/.test(code)) return `TLS 证书校验失败（${code}）`
   if (name === 'TimeoutError' || name === 'AbortError') return '响应超时'
   if (name === 'SyntaxError') return '服务响应格式异常'
   if (name === 'TypeError') return '无法连接服务'
@@ -196,15 +202,18 @@ export function normalizeNodeResponse(payload: unknown, now = Date.now()): NodeS
   if (!raw) throw new Error(`节点监控中未找到 ${NODE_NAME}`)
 
   const timestamp = normalizedTimestamp(raw.timestamp)
-  const stale = timestamp === null || now - timestamp > NODE_STALE_AFTER_MS
+  const future = timestamp !== null && timestamp > now + 60_000
+  const stale = timestamp === null || future || now - timestamp > NODE_STALE_AFTER_MS
   return {
     name: NODE_NAME,
-    status: stale ? 'outage' : 'operational',
+    status: stale ? 'unknown' : 'operational',
     timestamp,
     systemType: String(raw.system?.type || '未知'),
     cpuUsage: usagePercent(raw.system?.cpuUsage),
     memoryUsage: usagePercent(raw.system?.memUsage),
-    message: stale ? '节点数据已超过 10 分钟未更新' : '运行正常',
+    message: timestamp === null ? '节点监控缺少有效时间戳'
+      : future ? '节点时间戳超前，无法确认当前状态' : stale ? '节点数据已超过 10 分钟未更新' : '运行正常',
+    ...(stale ? {} : { lastSuccessAt: timestamp! }),
   }
 }
 
@@ -227,6 +236,9 @@ export function normalizeMinecraftResponse(payload: unknown): MinecraftStatus {
     protocol: online && raw?.protocol != null ? String(raw.protocol) : null,
     latencyMs: online && latency !== null ? Math.max(0, Math.round(latency)) : null,
     message: online ? status === 'degraded' ? '服务在线，但响应较慢' : '服务在线' : String(raw?.error || '服务器离线'),
+    ...(typeof raw.probeTarget === 'string' ? { probeTarget: raw.probeTarget } : {}),
+    ...Object.fromEntries(['dnsLatencyMs', 'tcpLatencyMs', 'responseLatencyMs']
+      .filter((key) => Number.isFinite(raw[key])).map((key) => [key, raw[key]])),
   }
 }
 
@@ -251,7 +263,8 @@ export function deriveOverallStatus(
 ): StatusTone {
   const tones = [...services.map((service) => service.status), node.status, minecraft.status]
   if (tones.every((tone) => tone === 'operational')) return 'operational'
-  if (tones.every((tone) => tone === 'outage' || tone === 'unknown')) return 'outage'
+  if (tones.every((tone) => tone === 'outage')) return 'outage'
+  if (tones.every((tone) => tone === 'outage' || tone === 'unknown')) return 'unknown'
   return 'degraded'
 }
 
@@ -293,7 +306,7 @@ async function checkService(definition: ServiceDefinition): Promise<ServiceStatu
   } catch (error) {
     return {
       ...publicDefinition,
-      status: 'outage',
+      status: response && !response.ok ? 'outage' : 'unknown',
       latencyMs: null,
       httpStatus: response?.status ?? null,
       checkedAt,
@@ -317,7 +330,8 @@ function isFreshSnapshot(snapshot: StatusSnapshot, now: number): boolean {
 }
 
 function hasTransientFailures(snapshot: StatusSnapshot): boolean {
-  return snapshot.services.some((service) => service.status === 'outage' && isTransientFailureMessage(service.message))
+  return snapshot.services.some((service) => service.status === 'unknown'
+      || service.status === 'outage' && isTransientFailureMessage(service.message))
     || snapshot.node.status === 'unknown'
     || snapshot.minecraft.status === 'unknown'
 }
@@ -332,7 +346,11 @@ export function recoverTransientFailures(
   previous: StatusSnapshot | null,
   now = Date.now(),
 ): StatusSnapshot {
-  if (!previous || !isFreshSnapshot(previous, now)) return snapshot
+  if (!previous) return snapshot
+  const fresh = (observedAt: number | undefined) => {
+    const age = now - (observedAt ?? previous.generatedAt)
+    return age >= 0 && age <= TRANSIENT_FAILURE_GRACE_MS
+  }
 
   let recovered = false
   const recoveredNames: string[] = []
@@ -341,8 +359,8 @@ export function recoverTransientFailures(
     if (
       !prior
       || (prior.status !== 'operational' && prior.status !== 'degraded')
-      || service.status !== 'outage'
-      || !isTransientFailureMessage(service.message)
+      || !fresh(prior.lastSuccessAt ?? prior.checkedAt)
+      || !(service.status === 'unknown' || service.status === 'outage' && isTransientFailureMessage(service.message))
     ) return service
     recovered = true
     recoveredNames.push(service.name)
@@ -351,39 +369,47 @@ export function recoverTransientFailures(
       status: prior.status,
       latencyMs: prior.latencyMs,
       httpStatus: prior.httpStatus,
-      checkedAt: now,
+      checkedAt: prior.checkedAt,
+      lastSuccessAt: prior.lastSuccessAt ?? prior.checkedAt,
+      stale: true,
       message: `本次检测失败，沿用最近一次成功状态（${service.message}）`,
     }
   })
 
-  let node = snapshot.node
-  if (snapshot.node.status === 'unknown' && isTransientFailureMessage(snapshot.errors.node)) {
+  let node = snapshot.node.status === 'unknown' && (previous.node.status === 'operational' || previous.node.status === 'degraded')
+    ? { ...snapshot.node, lastSuccessAt: previous.node.lastSuccessAt ?? previous.node.timestamp ?? previous.generatedAt } : snapshot.node
+  if (snapshot.node.status === 'unknown' && fresh(previous.node.lastSuccessAt ?? previous.node.timestamp ?? undefined)) {
     if (previous.node.status === 'operational' || previous.node.status === 'degraded') {
       recovered = true
       recoveredNames.push('运行节点')
       node = {
         ...previous.node,
+        stale: true,
+        lastSuccessAt: previous.node.lastSuccessAt ?? previous.node.timestamp ?? previous.generatedAt,
         message: `本次检测失败，沿用最近一次成功状态（${snapshot.errors.node}）`,
       }
     }
   }
 
-  let minecraft = snapshot.minecraft
-  if (snapshot.minecraft.status === 'unknown' && isTransientFailureMessage(snapshot.errors.minecraft)) {
+  let minecraft = snapshot.minecraft.status === 'unknown' && (previous.minecraft.status === 'operational' || previous.minecraft.status === 'degraded')
+    ? { ...snapshot.minecraft, lastSuccessAt: previous.minecraft.lastSuccessAt ?? previous.generatedAt } : snapshot.minecraft
+  if (snapshot.minecraft.status === 'unknown' && fresh(previous.minecraft.lastSuccessAt)) {
     if (previous.minecraft.status === 'operational' || previous.minecraft.status === 'degraded') {
       recovered = true
       recoveredNames.push('Minecraft 游戏服务')
       minecraft = {
         ...previous.minecraft,
+        probePhase: snapshot.minecraft.probePhase,
+        probeTarget: snapshot.minecraft.probeTarget ?? previous.minecraft.probeTarget,
+        stale: true,
+        lastSuccessAt: previous.minecraft.lastSuccessAt ?? previous.generatedAt,
         message: `本次检测失败，沿用最近一次成功状态（${snapshot.errors.minecraft}）`,
       }
     }
   }
 
-  if (!recovered) return snapshot
+  if (!recovered) return { ...snapshot, node, minecraft }
   const errors = { ...snapshot.errors }
-  if (node !== snapshot.node) delete errors.node
-  if (minecraft !== snapshot.minecraft) delete errors.minecraft
   errors.worker = `本次检测存在瞬时网络失败，已沿用最近一次成功状态：${recoveredNames.join('、')}`
   return {
     ...snapshot,
@@ -393,6 +419,7 @@ export function recoverTransientFailures(
     overall: deriveOverallStatus(services, node, minecraft),
     errors,
     stale: true,
+    observed: { node: snapshot.node, minecraft: snapshot.minecraft, services: snapshot.services },
   }
 }
 
@@ -416,6 +443,7 @@ export async function collectStatusSnapshot(minecraftProbe = probeMinecraftStatu
   try {
     if (!nodeResult.ok) throw nodeResult.error
     node = normalizeNodeResponse(nodeResult.value)
+    if (node.status === 'unknown') errors.node = node.message
   } catch (error) {
     errors.node = errorMessage(error, error instanceof Error ? error.message : '节点监控暂不可用')
     node = {
@@ -433,6 +461,7 @@ export async function collectStatusSnapshot(minecraftProbe = probeMinecraftStatu
   try {
     if (!minecraftResult.ok) throw minecraftResult.error
     minecraft = normalizeMinecraftResponse(minecraftResult.value)
+    if (minecraft.online) minecraft.lastSuccessAt = Date.now()
   } catch (error) {
     errors.minecraft = errorMessage(error, error instanceof Error ? error.message : 'Minecraft 状态暂不可用')
     minecraft = {
@@ -445,6 +474,8 @@ export async function collectStatusSnapshot(minecraftProbe = probeMinecraftStatu
       protocol: null,
       latencyMs: null,
       message: errors.minecraft,
+      probeTarget: (error as { probeTarget?: string } | null)?.probeTarget,
+      probePhase: (error as { probePhase?: string } | null)?.probePhase,
     }
   }
 
@@ -467,22 +498,23 @@ export async function getStatusSnapshot(force = false, source?: unknown): Promis
 
   pendingSnapshot = collectStatusSnapshot()
     .then(async (snapshot) => {
-      let previous = cachedSnapshot?.stale ? null : cachedSnapshot
-      if (hasTransientFailures(snapshot) && (!previous || !isFreshSnapshot(previous, Date.now()))) {
+      let previous = cachedSnapshot
+      if (hasTransientFailures(snapshot)) {
         try {
-          previous = await getLatestStatusSnapshot(source)
+          previous = await getLastSuccessfulStatusSnapshot(source) ?? previous
         } catch {
-          previous = null
+          // D1 暂不可用时仍尝试使用进程内快照；逐项成功时间限制复用期限。
         }
       }
       const displaySnapshot = recoverTransientFailures(snapshot, previous)
       try {
         await saveStatusSnapshot(snapshot, source)
-        displaySnapshot.history = historyPoints(await getStatusHistory(source, 24), MAX_HISTORY_POINTS)
+        Object.assign(displaySnapshot, statusHistoryData(await getStatusHistory(source, 24)))
+        if (!hasStatusDatabase(source)) displaySnapshot.errors.storage = '未配置 D1 绑定，历史仅保存在当前进程内'
       } catch (error) {
         console.warn('[service-status] 状态历史存储失败', error instanceof Error ? error.message : String(error))
         displaySnapshot.errors.storage = errorMessage(error, '状态历史存储暂不可用')
-        displaySnapshot.history = historyPoints(getMemoryStatusHistory(24), MAX_HISTORY_POINTS)
+        Object.assign(displaySnapshot, statusHistoryData(getMemoryStatusHistory(24)))
       }
       cachedSnapshot = displaySnapshot
       cachedAt = Date.now()
@@ -499,12 +531,13 @@ export async function getStatusSnapshot(force = false, source?: unknown): Promis
         fallback = getLatestMemoryStatusSnapshot()
       }
       if (!fallback) throw error
+      if (!isFreshSnapshot(fallback, Date.now())) throw error
       fallback.stale = true
       fallback.errors.worker = errorMessage(error, '实时状态检测失败，当前显示最近一次记录')
       try {
-        fallback.history = historyPoints(await getStatusHistory(source, 24), MAX_HISTORY_POINTS)
+        Object.assign(fallback, statusHistoryData(await getStatusHistory(source, 24)))
       } catch {
-        fallback.history = historyPoints(getMemoryStatusHistory(24), MAX_HISTORY_POINTS)
+        Object.assign(fallback, statusHistoryData(getMemoryStatusHistory(24)))
       }
       return fallback
     })

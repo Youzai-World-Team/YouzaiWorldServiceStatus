@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import type { StatusSnapshot } from '../shared/status.ts'
-import { getLatestStatusSnapshot, getStatusHistory, saveStatusSnapshot, STATUS_BUCKET_MS, STATUS_RETENTION_MS } from '../server/utils/status-db.ts'
+import { getLatestStatusSnapshot, getLastSuccessfulStatusSnapshot, getStatusHistory, statusHistoryData, saveStatusSnapshot, STATUS_BUCKET_MS, STATUS_RETENTION_MS } from '../server/utils/status-db.ts'
 
 /** In-memory SQLite with the D1 statement API, including exec's line splitting. */
 function database() {
@@ -78,4 +78,53 @@ test('一次 D1 初始化失败后后续请求可以重试', async (t) => {
   await assert.rejects(saveStatusSnapshot(snapshot(), source), /temporarily unavailable/)
   await saveStatusSnapshot(snapshot(), source)
   assert.equal((await getStatusHistory(source, 24)).length, 1)
+})
+
+
+test('成功记录跨冷启动保留，同桶失败不会覆盖最后成功时间', async (t) => {
+  const db = database()
+  t.after(() => db.sqlite.close())
+  const source = { env: { DB: db } }
+  const now = Date.now()
+  const successful = snapshot(now)
+  await saveStatusSnapshot(successful, source)
+  const failed = snapshot(now + 1)
+  failed.node.status = 'unknown'
+  failed.minecraft.status = 'unknown'
+  failed.minecraft.online = false
+  await saveStatusSnapshot(failed, source)
+  const cold = { env: { DB: { prepare: db.prepare } } }
+  assert.equal((await getLatestStatusSnapshot(cold))?.minecraft.status, 'unknown')
+  const lastSuccess = await getLastSuccessfulStatusSnapshot(cold)
+  assert.equal(lastSuccess?.minecraft.status, 'operational')
+  assert.equal(lastSuccess?.minecraft.lastSuccessAt, now)
+  assert.equal(lastSuccess?.node.lastSuccessAt, now)
+})
+
+test('全部未知的节点历史不算离线，游戏历史独立计算', () => {
+  const now = Date.now()
+  const samples = Array.from({ length: 288 }, (_, i) => {
+    const data = snapshot(now - (287 - i) * STATUS_BUCKET_MS)
+    data.node.status = 'unknown'
+    return { ...data, capturedAt: data.generatedAt }
+  })
+  const data = statusHistoryData(samples, now)
+  assert.equal(data.availability.node.onlinePercent, null)
+  assert.equal(data.availability.node.coveragePercent, 0)
+  assert.ok(data.history.every(point => point.status === 'unknown'))
+  assert.equal(data.availability.minecraft.onlinePercent, 100)
+  assert.equal(data.availability.minecraft.coveragePercent, 100)
+})
+
+test('红条聚合不会改变原始采样在线率，缺失时间保持未知', () => {
+  const now = Date.now()
+  const samples = Array.from({ length: 288 }, (_, i) => {
+    const data = snapshot(now - (287 - i) * STATUS_BUCKET_MS)
+    data.node.status = i % 3 === 0 ? 'outage' : 'operational'
+    return { ...data, capturedAt: data.generatedAt }
+  })
+  const data = statusHistoryData(samples, now)
+  assert.equal(data.history.length, 96)
+  assert.ok(Math.abs(data.availability.node.onlinePercent! - 200 / 3) < .0001)
+  assert.equal(statusHistoryData(samples.slice(-1), now).history.filter(point => point.status === 'unknown').length, 95)
 })

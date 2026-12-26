@@ -144,3 +144,26 @@ for (const [name, packet] of [
     assert.equal(socket.destroyed, true)
   })
 }
+
+
+test('瞬时断连在总时限内重试一次，成功返回实际连接目标与分阶段耗时', async () => {
+  let attempts = 0
+  const sockets: FakeSocket[] = []
+  const result = await probeMinecraftStatus('127.0.0.1', 52531, {
+    timeoutMs: 1000,
+    connectSocket: () => {
+      const socket = new FakeSocket()
+      sockets.push(socket)
+      const current = ++attempts
+      socket.reply = connection => current === 1 ? connection.destroy() : connection.emit('data', responsePacket())
+      return socket.connect()
+    },
+  })
+  assert.equal(attempts, 2)
+  assert.equal(result.online, true)
+  assert.equal(result.probeTarget, '127.0.0.1:52531')
+  assert.ok(Number.isFinite(result.dnsLatencyMs))
+  assert.ok(Number.isFinite(result.tcpLatencyMs))
+  assert.ok(Number.isFinite(result.responseLatencyMs))
+  assert.ok(sockets.every(socket => socket.destroyed))
+})

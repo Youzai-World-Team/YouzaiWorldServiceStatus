@@ -1,4 +1,5 @@
-import type { StatusHistorySample, StatusSnapshot } from '../../shared/status.ts'
+import { aggregateAvailabilityPoints, availabilityState, isAvailableStatus, summarizeAvailability } from '../../shared/status.ts'
+import type { AvailabilityPoint, StatusHistorySample, StatusSnapshot } from '../../shared/status.ts'
 
 export const STATUS_RETENTION_HOURS = 72
 export const STATUS_RETENTION_MS = STATUS_RETENTION_HOURS * 60 * 60 * 1000
@@ -30,6 +31,7 @@ interface CloudflareSource {
 }
 
 const memorySamples = new Map<number, StatusHistorySample>()
+const memorySuccesses = new Map<string, { observedAt: number; value: unknown }>()
 const schemaPromises = new WeakMap<object, Promise<void>>()
 
 function databaseFrom(source?: unknown): D1DatabaseLike | null {
@@ -55,6 +57,10 @@ function databaseFrom(source?: unknown): D1DatabaseLike | null {
   return null
 }
 
+export function hasStatusDatabase(source?: unknown): boolean {
+  return databaseFrom(source) !== null
+}
+
 async function ensureSchema(db: D1DatabaseLike): Promise<void> {
   const existing = schemaPromises.get(db as object)
   if (existing) return existing
@@ -70,6 +76,11 @@ async function ensureSchema(db: D1DatabaseLike): Promise<void> {
       errors_json TEXT NOT NULL
     )`).run()
     await db.prepare('CREATE INDEX IF NOT EXISTS status_samples_captured_idx ON status_samples (captured_at DESC)').run()
+    await db.prepare(`CREATE TABLE IF NOT EXISTS status_last_success (
+      component TEXT PRIMARY KEY,
+      observed_at INTEGER NOT NULL,
+      value_json TEXT NOT NULL
+    )`).run()
   })()
   schemaPromises.set(db as object, promise)
   try {
@@ -125,6 +136,20 @@ export async function saveStatusSnapshot(snapshot: StatusSnapshot, source?: unkn
   memorySamples.set(sample.capturedAt, sample)
   pruneMemory(Date.now())
 
+  const successes = [
+    { component: 'node', value: snapshot.node, observedAt: snapshot.node.timestamp ?? snapshot.generatedAt },
+    { component: 'minecraft', value: snapshot.minecraft, observedAt: snapshot.generatedAt },
+    ...snapshot.services.map((service) => ({ component: service.id, value: service, observedAt: service.checkedAt })),
+  ].filter(({ value, observedAt }) => isAvailableStatus(value.status) && !value.stale && Number.isFinite(observedAt))
+  for (const { component, value, observedAt } of successes) {
+    if (observedAt >= (memorySuccesses.get(component)?.observedAt ?? 0)) {
+      memorySuccesses.set(component, { observedAt, value: { ...value, lastSuccessAt: observedAt } })
+    }
+  }
+  for (const [component, success] of memorySuccesses) {
+    if (success.observedAt < Date.now() - STATUS_RETENTION_MS) memorySuccesses.delete(component)
+  }
+
   const db = databaseFrom(source)
   if (!db) return sample
 
@@ -141,7 +166,14 @@ export async function saveStatusSnapshot(snapshot: StatusSnapshot, source?: unkn
     JSON.stringify(sample.minecraft),
     JSON.stringify(sample.errors),
   ).run()
+  for (const { component, value, observedAt } of successes) {
+    await db.prepare(`INSERT INTO status_last_success (component, observed_at, value_json) VALUES (?, ?, ?)
+      ON CONFLICT(component) DO UPDATE SET observed_at = excluded.observed_at, value_json = excluded.value_json
+      WHERE excluded.observed_at >= status_last_success.observed_at
+    `).bind(component, observedAt, JSON.stringify({ ...value, lastSuccessAt: observedAt })).run()
+  }
   await db.prepare('DELETE FROM status_samples WHERE captured_at < ?').bind(Date.now() - STATUS_RETENTION_MS).run()
+  await db.prepare('DELETE FROM status_last_success WHERE observed_at < ?').bind(Date.now() - STATUS_RETENTION_MS).run()
   return sample
 }
 
@@ -224,27 +256,57 @@ export function getLatestMemoryStatusSnapshot(): StatusSnapshot | null {
   return sample ? snapshotFromSample(sample) : null
 }
 
-export function historyPoints(samples: StatusHistorySample[], max = 96): { time: number; status: 'online' | 'offline' }[] {
-  const limit = Number.isFinite(Number(max)) ? Math.max(0, Math.trunc(Number(max))) : 96
-  if (!limit) return []
-  const points = samples
-    .map((sample) => ({
-      time: sample.capturedAt,
-      status: sample.node.status === 'operational' || sample.node.status === 'degraded' ? 'online' as const : 'offline' as const,
-    }))
-  if (points.length <= limit) return points
+export function historyPoints(samples: StatusHistorySample[], max = 96): AvailabilityPoint[] {
+  return aggregateAvailabilityPoints(samples.map((sample) => ({
+    time: sample.capturedAt, status: availabilityState(sample.node.status),
+  })), max)
+}
 
-  // The monitor samples every five minutes (up to 288 samples per day), while
-  // the compact charts render 96 bars. Aggregate across the complete requested
-  // interval instead of slicing to the last eight hours. A bucket is considered
-  // offline when any contained sample was offline, so brief outages stay visible.
-  return Array.from({ length: limit }, (_, index) => {
-    const start = Math.floor(index * points.length / limit)
-    const end = Math.floor((index + 1) * points.length / limit)
-    const bucket = points.slice(start, Math.max(start + 1, end))
-    return {
-      time: bucket[bucket.length - 1]!.time,
-      status: bucket.some((point) => point.status === 'offline') ? 'offline' as const : 'online' as const,
+export function statusHistoryData(samples: StatusHistorySample[], now = Date.now()) {
+  const from = now - 24 * 60 * 60 * 1000
+  const recent = samples.filter((sample) => sample.capturedAt >= from && sample.capturedAt <= now)
+  const node = recent.map((sample) => ({ time: sample.capturedAt, status: availabilityState(sample.node.status) }))
+  const minecraft = recent.map((sample) => ({ time: sample.capturedAt, status: availabilityState(sample.minecraft.status) }))
+  return {
+    history: aggregateAvailabilityPoints(node, 96, { from, to: now }),
+    minecraftHistory: aggregateAvailabilityPoints(minecraft, 96, { from, to: now }),
+    availability: { node: summarizeAvailability(node), minecraft: summarizeAvailability(minecraft) },
+  }
+}
+
+/** 最近成功记录独立于五分钟样本，失败覆盖历史桶后仍可跨冷启动读取。 */
+export async function getLastSuccessfulStatusSnapshot(source?: unknown): Promise<StatusSnapshot | null> {
+  const db = databaseFrom(source)
+  let successes = memorySuccesses
+  if (db) {
+    await ensureSchema(db)
+    const result = await db.prepare('SELECT component, observed_at, value_json FROM status_last_success WHERE observed_at >= ?')
+      .bind(Date.now() - STATUS_RETENTION_MS).all<Record<string, unknown>>()
+    successes = new Map()
+    for (const row of result.results) {
+      try {
+        const observedAt = Number(row.observed_at)
+        const value = JSON.parse(String(row.value_json))
+        if (Number.isFinite(observedAt) && value && isAvailableStatus(value.status)) {
+          successes.set(String(row.component), { observedAt, value: { ...value, lastSuccessAt: observedAt } })
+        }
+      } catch { /* 跳过损坏记录，其他项目仍可恢复。 */ }
     }
-  })
+  }
+  if (!successes.size) return null
+  return {
+    generatedAt: Math.max(...[...successes.values()].map((success) => success.observedAt)),
+    refreshAfterMs: STATUS_BUCKET_MS,
+    overall: 'unknown',
+    services: [...successes.entries()].filter(([key]) => key !== 'node' && key !== 'minecraft')
+      .map(([, success]) => success.value as StatusSnapshot['services'][number]),
+    node: successes.get('node')?.value as StatusSnapshot['node'] ?? {
+      name: 'EQAD-003', status: 'unknown', timestamp: null, systemType: null, cpuUsage: null, memoryUsage: null, message: '暂无成功观测',
+    },
+    minecraft: successes.get('minecraft')?.value as StatusSnapshot['minecraft'] ?? {
+      address: 'play.mcyzw.top:25703', status: 'unknown', online: false,
+      playersOnline: null, playersMax: null, version: null, protocol: null, latencyMs: null, message: '暂无成功观测',
+    },
+    history: [], errors: {},
+  }
 }

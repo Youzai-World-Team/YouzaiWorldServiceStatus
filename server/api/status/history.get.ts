@@ -1,5 +1,5 @@
 import { getQuery } from 'h3'
-import { getMemoryStatusHistory, getStatusHistory } from '../../utils/status-db'
+import { getMemoryStatusHistory, getStatusHistory, hasStatusDatabase } from '../../utils/status-db'
 
 export default defineEventHandler(async (event) => {
   setResponseHeaders(event, {
@@ -15,6 +15,7 @@ export default defineEventHandler(async (event) => {
   let storageError: string | undefined
   try {
     samples = await getStatusHistory(event, hours)
+    if (!hasStatusDatabase(event)) storageError = '未配置 D1 绑定，历史仅保存在当前进程内'
   } catch {
     // A transient D1 failure should not make the public status graph disappear;
     // the process-local cache still contains recent samples when available.
